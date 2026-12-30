@@ -1140,6 +1140,52 @@ def test_upload_files_rejects_total_size_over_limit_and_cleans_request_files(tmp
     assert not (thread_uploads_dir / "second.txt").exists()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filename", ["report.txt", "report.pdf"])
+@pytest.mark.parametrize("cancelled", [False, True], ids=["over-limit", "cancelled"])
+async def test_rejected_batch_keeps_later_same_name_upload(tmp_path, monkeypatch, filename, cancelled):
+    folder = tmp_path / "uploads"
+    folder.mkdir()
+    monkeypatch.setattr(uploads, "ensure_uploads_dir", lambda *args, **kwargs: folder)
+    monkeypatch.setattr(uploads, "get_uploads_dir", lambda *args, **kwargs: folder)
+    monkeypatch.setattr(uploads, "get_sandbox_provider", _mounted_provider)
+    config = SimpleNamespace(uploads={"max_total_size": 5, "auto_convert_documents": True})
+
+    async def convert(source, output_path):
+        output_path.write_bytes(source.read_bytes())
+        return output_path
+
+    monkeypatch.setattr(uploads, "convert_file_to_markdown", convert)
+
+    async def upload(*files):
+        return await call_unwrapped(uploads.upload_files, "thread-a", request=MagicMock(), files=list(files), config=config)
+
+    class LastPart(ChunkedUpload):
+        async def read(self, size):
+            # The first part is visible. Another request deletes it and
+            # successfully reuses the name before this batch exceeds its limit.
+            await call_unwrapped(uploads.delete_uploaded_file, "thread-a", filename, request=MagicMock())
+            if filename.endswith(".pdf"):
+                await call_unwrapped(uploads.delete_uploaded_file, "thread-a", "report.md", request=MagicMock())
+            other = await upload(ChunkedUpload(filename, [b"new"]))
+            assert other.success and other.files[0].filename == filename
+            if cancelled:
+                raise asyncio.CancelledError
+            return await super().read(size)
+
+    with pytest.raises(asyncio.CancelledError if cancelled else HTTPException) as rejected:
+        await upload(ChunkedUpload(filename, [b"old"]), ChunkedUpload("own.txt", [b"1"]), LastPart("last.txt", [b"23"]))
+
+    if not cancelled:
+        assert rejected.value.status_code == 413
+    assert not (folder / "own.txt").exists()
+    assert not (folder / "last.txt").exists()
+    assert (folder / filename).read_bytes() == b"new"
+    if filename.endswith(".pdf"):
+        assert (folder / "report.md").read_bytes() == b"new"
+        assert resolve_companion(folder / filename) == folder / "report.md"
+
+
 def test_upload_files_does_not_sync_non_local_sandbox_when_total_size_exceeds_limit(tmp_path):
     thread_uploads_dir = tmp_path / "uploads"
     thread_uploads_dir.mkdir(parents=True)
